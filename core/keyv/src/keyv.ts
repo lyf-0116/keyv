@@ -453,10 +453,45 @@ export class Keyv<GenericValue = KeyvAny> extends Hookified {
 		keys: string[],
 	): Promise<Array<KeyvStorageGetResult<Value | undefined>>> {
 		if (typeof this._store.getMany === "function") {
-			return this._store.getMany<Value>(keys);
+			const results = await this._store.getMany<Value>(keys);
+			// A backend that compresses its reply (only returning rows it found) gives no way to map
+			// a row back to its key once a slot is missing, so treating the rows as positional would
+			// shift later entries onto the wrong keys and could delete a fresh entry. Read each key on
+			// its own instead, which keeps one definite slot per key.
+			if (Array.isArray(results) && results.length < keys.length) {
+				return Promise.all(keys.map(async (key) => this._store.get<Value>(key)));
+			}
+
+			if (!Array.isArray(results)) {
+				return keys.map(() => undefined);
+			}
+
+			return results;
 		}
 
 		return Promise.all(keys.map(async (key) => this._store.get<Value>(key)));
+	}
+
+	/**
+	 * Forces a batch delete receipt to one boolean per requested key. An adapter can return a
+	 * single boolean for the batch or fewer flags than keys; such a receipt can not name the key
+	 * that each flag describes, so every missing position is treated as not deleted.
+	 * @param keys - the keys the caller asked to delete
+	 * @param results - the per-key flags, a single batch flag, or nothing
+	 * @returns one boolean per key, in the order of `keys`
+	 */
+	private normalizeDeleteResults(
+		keys: string[],
+		results: boolean[] | boolean | undefined,
+	): boolean[] {
+		if (Array.isArray(results)) {
+			return keys.map((_, index) => results[index] === true);
+		}
+
+		// A lone boolean only proves a batch outcome, never which key it applied to. The bridge
+		// already expands this case through per-key deletes; a direct adapter that still returns one
+		// is reported conservatively so the count never exceeds the real removals.
+		return keys.map(() => false);
 	}
 
 	/**
@@ -741,7 +776,7 @@ export class Keyv<GenericValue = KeyvAny> extends Hookified {
 				results = Array.isArray(storeResult) ? (storeResult as boolean[]) : entries.map(() => true);
 				this.emitTelemetry(
 					KeyvEvents.STAT_SET,
-					entries.map((e) => e.key),
+					entries.filter((_, index) => results[index] === true).map((e) => e.key),
 				);
 			} catch (error) {
 				this.emit(KeyvEvents.ERROR, error);
@@ -846,7 +881,7 @@ export class Keyv<GenericValue = KeyvAny> extends Hookified {
 				results = Array.isArray(storeResult) ? (storeResult as boolean[]) : entries.map(() => true);
 				this.emitTelemetry(
 					KeyvEvents.STAT_SET,
-					entries.map((e) => e.key),
+					entries.filter((_, index) => results[index] === true).map((e) => e.key),
 				);
 			} catch (error) {
 				this.emit(KeyvEvents.ERROR, error);
@@ -908,7 +943,9 @@ export class Keyv<GenericValue = KeyvAny> extends Hookified {
 			key,
 			value: result,
 		});
-		this.emitTelemetry(KeyvEvents.STAT_DELETE, key as string);
+		if (result) {
+			this.emitTelemetry(KeyvEvents.STAT_DELETE, key as string);
+		}
 
 		return result;
 	}
@@ -930,8 +967,13 @@ export class Keyv<GenericValue = KeyvAny> extends Hookified {
 			let results: boolean[];
 
 			try {
-				results = await this._store.deleteMany(keys);
-				this.emitTelemetry(KeyvEvents.STAT_DELETE, keys);
+				const storeResults = await this._store.deleteMany(keys);
+				results = this.normalizeDeleteResults(keys, storeResults);
+				// Count only the keys the store actually removed, one event per real delete.
+				this.emitTelemetry(
+					KeyvEvents.STAT_DELETE,
+					keys.filter((_, index) => results[index] === true),
+				);
 			} catch (error) {
 				this.emit(KeyvEvents.ERROR, error);
 				this.emitTelemetry(KeyvEvents.STAT_ERROR, keys);
@@ -1082,7 +1124,7 @@ export class Keyv<GenericValue = KeyvAny> extends Hookified {
 				}
 
 				if (this._checkExpired && isDataExpired(data)) {
-					await this.delete(key as string);
+					await this.pruneExpiredKeys([key as string]);
 					continue;
 				}
 
@@ -1216,9 +1258,36 @@ export class Keyv<GenericValue = KeyvAny> extends Hookified {
 			results.push(deserialized);
 		}
 
-		await deleteExpiredKeys(keyArray, results, this);
+		await deleteExpiredKeys(keyArray, results, (expiredKeys) => this.pruneExpiredKeys(expiredKeys));
 
 		return results;
+	}
+
+	/**
+	 * Removes entries that a read found expired. This is Keyv's own cleanup, not a caller delete:
+	 * it bypasses the delete hooks and emits `stat:expire`, so the business delete count stays
+	 * equal to the deletes callers asked for. A store failure follows the usual error rule and
+	 * leaves the entry filtered from this read without changing the caller-facing result.
+	 * @param keys - the expired keys to remove
+	 */
+	private async pruneExpiredKeys(keys: string[]): Promise<void> {
+		if (keys.length === 0) {
+			return;
+		}
+
+		try {
+			if (typeof this._store.deleteMany === "function") {
+				await this._store.deleteMany(keys);
+			} else {
+				for (const key of keys) {
+					await this._store.delete(key);
+				}
+			}
+			this.emitTelemetry(KeyvEvents.STAT_EXPIRE, keys);
+		} catch (error) {
+			this.emit(KeyvEvents.ERROR, error);
+			this.emitTelemetry(KeyvEvents.STAT_ERROR, keys);
+		}
 	}
 
 	/**

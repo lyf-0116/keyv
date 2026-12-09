@@ -63,6 +63,30 @@ describe("stats counters", () => {
 		expect(stats.maxEntries).toBe(1000);
 	});
 
+	test("keeps read-path expiry cleanups separate from caller deletes", async () => {
+		const keyv = new Keyv({ stats: true });
+		const now = Date.now();
+
+		await keyv.set("fresh", "price");
+		await keyv.set("stale", "old");
+		// Write an expired envelope directly, then read it so Keyv prunes it on the read path.
+		const memory = keyv.store as unknown as {
+			_store: Map<string, { value: unknown; expires?: number }>;
+		};
+		memory._store.set("stale", { value: JSON.stringify({ value: "old", expires: now - 1000 }) });
+
+		await keyv.getMany(["fresh", "stale"]);
+		await keyv.delete("fresh");
+
+		expect(keyv.stats.deletes).toBe(1);
+		expect(keyv.stats.expireDeletes).toBe(1);
+
+		keyv.stats.reset();
+		expect(keyv.stats.deletes).toBe(0);
+		expect(keyv.stats.expireDeletes).toBe(0);
+		expect(keyv.stats.expireKeys.size).toBe(0);
+	});
+
 	test("will unsubscribe when enabled is set to false and re-subscribe on true", async () => {
 		const keyv = new Keyv({ stats: true });
 		await keyv.set("key1", "value1");

@@ -269,6 +269,13 @@ export class KeyvBridgeAdapter extends Hookified implements KeyvStorageAdapter {
 			const prefixedKeys = keys.map((key) => this.getKeyPrefix(key, this._namespace));
 			/* v8 ignore next -- @preserve */
 			const results = (await this._store.getMany?.(prefixedKeys)) ?? [];
+			// A legacy store can return only the rows it found. Once a slot is missing the rows can
+			// no longer be mapped back to their keys, so read each key on its own instead of letting
+			// the shorter list shift rows onto the wrong keys.
+			if (!Array.isArray(results) || results.length < prefixedKeys.length) {
+				return this.getManyOneByOne<T>(keys);
+			}
+
 			const values: Array<KeyvStorageGetResult<T | undefined>> = [];
 			for (const [index, data] of results.entries()) {
 				if (data === undefined || data === null) {
@@ -292,6 +299,23 @@ export class KeyvBridgeAdapter extends Hookified implements KeyvStorageAdapter {
 		for (const key of keys) {
 			const data = await this.get<T>(key);
 			values.push(data as KeyvStorageGetResult<T | undefined>);
+		}
+
+		return values;
+	}
+
+	/**
+	 * Reads each key on its own and keeps one positional slot per key. Used when the wrapped store's
+	 * batch read compresses its reply and the rows can not be mapped back to the requested keys.
+	 * @param keys - the keys to read, without a namespace prefix
+	 * @returns one stored value per key, with `undefined` for missing or expired keys
+	 */
+	private async getManyOneByOne<T>(
+		keys: string[],
+	): Promise<Array<KeyvStorageGetResult<T | undefined>>> {
+		const values: Array<KeyvStorageGetResult<T | undefined>> = [];
+		for (const key of keys) {
+			values.push(await this.get<T>(key));
 		}
 
 		return values;
@@ -365,7 +389,9 @@ export class KeyvBridgeAdapter extends Hookified implements KeyvStorageAdapter {
 			let liveIndex = 0;
 			return entries.map((entry) => {
 				if (isExpired(entry)) {
-					return true;
+					// An elapsed deadline writes nothing: the key is deleted instead. Report `false`
+					// so the receipt matches what is on disk.
+					return false;
 				}
 
 				const result = Array.isArray(liveResults) ? liveResults[liveIndex] : liveResults;
@@ -441,10 +467,27 @@ export class KeyvBridgeAdapter extends Hookified implements KeyvStorageAdapter {
 			const prefixedKeys = keys.map((key) => this.getKeyPrefix(key, this._namespace));
 			/* v8 ignore next -- @preserve */
 			const result = (await this._store.deleteMany?.(prefixedKeys)) ?? [];
-			// Normalize: some stores return a single boolean instead of an array
-			return Array.isArray(result) ? result : keys.map(() => result);
+			// Only an array with one flag per key is a truthful per-key receipt. A legacy store can
+			// return one boolean for the whole batch, or fewer flags than keys; spreading that over
+			// the batch would report failed deletes as successful. Fall back to one delete per key so
+			// every position reflects what actually happened to that key.
+			if (Array.isArray(result) && result.length === prefixedKeys.length) {
+				return result;
+			}
+
+			return this.deleteManyOneByOne(keys);
 		}
 
+		return this.deleteManyOneByOne(keys);
+	}
+
+	/**
+	 * Deletes each key on its own and reports the result per key. Used when the wrapped store does
+	 * not provide a trustworthy per-key batch receipt.
+	 * @param keys - the keys to delete, without a namespace prefix
+	 * @returns one boolean per key in the order of `keys`
+	 */
+	private async deleteManyOneByOne(keys: string[]): Promise<boolean[]> {
 		const results: boolean[] = [];
 		for (const key of keys) {
 			try {

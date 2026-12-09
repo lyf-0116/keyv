@@ -101,14 +101,17 @@ export function returnsPromise(store: { has: (key: string) => unknown }): boolea
 }
 
 /**
- * Scan parallel `keys` and `data` arrays, nullify any expired entries in
- * `data`, and batch-delete the corresponding keys via `keyv.deleteMany()`.
+ * Scan parallel `keys` and `data` arrays and nullify any expired entries in `data`. Returns the
+ * keys whose entries expired. The arrays stay positional. The caller must first make the read
+ * positional, falling back to per-key reads when a store compresses its batch reply.
+ * @param keys - the requested keys, in read order
+ * @param data - one decoded entry per key, with `undefined` for missing keys
+ * @returns the keys that held an expired entry
  */
-export async function deleteExpiredKeys<Value>(
+export function findExpiredKeys<Value>(
 	keys: string[],
 	data: Array<KeyvValue<Value> | undefined | null>,
-	keyv: { deleteMany(keys: string[]): Promise<boolean[]> },
-): Promise<void> {
+): string[] {
 	const expiredKeys: string[] = [];
 	for (const [index, row] of data.entries()) {
 		if (row !== undefined && row !== null && isDataExpired(row)) {
@@ -117,8 +120,25 @@ export async function deleteExpiredKeys<Value>(
 		}
 	}
 
+	return expiredKeys;
+}
+
+/**
+ * Scan parallel `keys` and `data` arrays, nullify any expired entries in `data`, and remove the
+ * corresponding keys through the supplied pruning function. The function runs on a read path and
+ * must count these removals as expiry cleanups, not as caller deletes.
+ * @param keys - the requested keys, in read order
+ * @param data - one decoded entry per key, with `undefined` for missing keys
+ * @param prune - removes the expired keys from the store
+ */
+export async function deleteExpiredKeys<Value>(
+	keys: string[],
+	data: Array<KeyvValue<Value> | undefined | null>,
+	prune: (expiredKeys: string[]) => Promise<void>,
+): Promise<void> {
+	const expiredKeys = findExpiredKeys(keys, data);
 	if (expiredKeys.length > 0) {
-		await keyv.deleteMany(expiredKeys);
+		await prune(expiredKeys);
 	}
 }
 

@@ -57,6 +57,8 @@ export enum KeyvEvents {
 	STAT_SET = "stat:set",
 	/** Telemetry: value deleted. */
 	STAT_DELETE = "stat:delete",
+	/** Telemetry: an expired entry removed while reading, not by a caller delete. */
+	STAT_EXPIRE = "stat:expire",
 	/** Telemetry: operation error. */
 	STAT_ERROR = "stat:error",
 }

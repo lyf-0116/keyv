@@ -361,7 +361,8 @@ describe("KeyvBridgeAdapter - Native Delegation (full store)", () => {
 			{ key: "live", value: "v1", expires: Date.now() + 60_000 },
 			{ key: "gone", value: "v2", expires: Date.now() - 1000 },
 		]);
-		expect(result).toEqual([true, true]);
+		// The elapsed entry writes nothing (its key is deleted), so its receipt is `false`.
+		expect(result).toEqual([true, false]);
 		// Only the live entry is batched into the native setMany.
 		expect(setManySpy).toHaveBeenCalledWith([
 			{ key: "live", value: "v1", ttl: expect.any(Number) },
@@ -373,7 +374,7 @@ describe("KeyvBridgeAdapter - Native Delegation (full store)", () => {
 		setManySpy.mockClear();
 		await bridge.set("p", "present");
 		expect(await bridge.setMany([{ key: "p", value: "x", expires: Date.now() - 1 }])).toEqual([
-			true,
+			false,
 		]);
 		expect(setManySpy).not.toHaveBeenCalled();
 		expect(store._map.has("p")).toBe(false);
@@ -391,15 +392,15 @@ describe("KeyvBridgeAdapter - Native Delegation (full store)", () => {
 
 		// One result per live entry, mapped back past the expired one
 		reply = [true, false];
-		expect(await bridge.setMany(entries)).toEqual([true, true, false]);
+		expect(await bridge.setMany(entries)).toEqual([true, false, false]);
 
 		// One boolean for the whole batch
 		reply = false;
-		expect(await bridge.setMany(entries)).toEqual([false, true, false]);
+		expect(await bridge.setMany(entries)).toEqual([false, false, false]);
 
 		// Nothing returned, as v5 adapters do, counts as success
 		reply = undefined;
-		expect(await bridge.setMany(entries)).toEqual([true, true, true]);
+		expect(await bridge.setMany(entries)).toEqual([true, false, true]);
 	});
 
 	test("setMany should report each entry the store's set rejects when it has no setMany", async () => {
@@ -435,6 +436,68 @@ describe("KeyvBridgeAdapter - Native Delegation (full store)", () => {
 				{ key: "b", value: "2" },
 			]),
 		).toEqual([true, false]);
+	});
+
+	test("getMany falls back to per-key reads when the store compresses its reply", async () => {
+		const map = new Map<string, unknown>();
+		map.set("fresh", { value: "price", expires: Date.now() + 60_000 });
+		map.set("stale", { value: "old", expires: Date.now() - 1000 });
+		const deleteSpy = vi.fn(async (key: string) => map.delete(key));
+		// Only rows the store finds come back; the missing key leaves no `undefined` slot.
+		const store: KeyvBridgeStore = {
+			...createFullStore(),
+			_map: map,
+			async get(key: string) {
+				return map.get(key);
+			},
+			async getMany(keys: string[]) {
+				return keys.filter((key) => map.has(key)).map((key) => map.get(key));
+			},
+			delete: deleteSpy,
+		};
+		const bridge = new KeyvBridgeAdapter(store);
+
+		const result = await bridge.getMany(["fresh", "missing", "stale"]);
+
+		expect(result[0]).toEqual({ value: "price", expires: expect.any(Number) });
+		expect(result[1]).toBeUndefined();
+		expect(result[2]).toBeUndefined();
+		// Only the expired key is removed; the fresh entry must survive.
+		expect(map.has("fresh")).toBe(true);
+		expect(map.has("stale")).toBe(false);
+		expect(deleteSpy).toHaveBeenCalledWith("stale");
+	});
+
+	test("deleteMany expands a single batch boolean into per-key results", async () => {
+		const map = new Map<string, unknown>([
+			["a", "1"],
+			["b", "2"],
+		]);
+		const deleteSpy = vi.fn(async (key: string) => map.delete(key));
+		// A legacy store answers the whole batch with one boolean.
+		const store: KeyvBridgeStore = {
+			async get(key: string) {
+				return map.get(key);
+			},
+			async set(key: string, value: unknown) {
+				map.set(key, value);
+			},
+			async clear() {
+				map.clear();
+			},
+			delete: deleteSpy,
+			async deleteMany(keys: string[]) {
+				// A legacy store answers the whole batch with one boolean and does not say which key
+				// it removed, so the bridge must not trust it as a per-key receipt.
+				return keys.length > 0;
+			},
+		};
+		const bridge = new KeyvBridgeAdapter(store);
+
+		const result = await bridge.deleteMany(["a", "b", "missing"]);
+
+		expect(result).toEqual([true, true, false]);
+		expect(deleteSpy).toHaveBeenCalledWith("missing");
 	});
 });
 

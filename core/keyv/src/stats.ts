@@ -37,6 +37,7 @@ export class KeyvStats {
 	private _misses = 0;
 	private _sets = 0;
 	private _deletes = 0;
+	private _expireDeletes = 0;
 	private _errors = 0;
 
 	private _maxEntries: number = 1000;
@@ -46,6 +47,7 @@ export class KeyvStats {
 	private readonly missKeysMap = new Map<string, number>();
 	private readonly setKeysMap = new Map<string, number>();
 	private readonly deleteKeysMap = new Map<string, number>();
+	private readonly expireKeysMap = new Map<string, number>();
 	private readonly errorKeysMap = new Map<string, number>();
 
 	private _emitter?: IEventEmitter;
@@ -100,6 +102,14 @@ export class KeyvStats {
 	}
 
 	/**
+	 * Total number of expired entries removed on a read path. These are cleanups Keyv performs
+	 * itself, not deletes a caller asked for, so they are counted separately from {@link deletes}.
+	 */
+	public get expireDeletes(): number {
+		return this._expireDeletes;
+	}
+
+	/**
 	 * Total number of cache errors.
 	 */
 	public get errors(): number {
@@ -132,6 +142,13 @@ export class KeyvStats {
 	 */
 	public get deleteKeys(): Map<string, number> {
 		return this.deleteKeysMap;
+	}
+
+	/**
+	 * LRU-bounded map of key to count for entries removed because they expired on a read.
+	 */
+	public get expireKeys(): Map<string, number> {
+		return this.expireKeysMap;
 	}
 
 	/**
@@ -244,6 +261,11 @@ export class KeyvStats {
 			this.incrementKeys(this.deleteKeysMap, this.buildKeyEventName(event));
 		};
 
+		const expireListener = (event: KeyvTelemetryEvent) => {
+			this._expireDeletes++;
+			this.incrementKeys(this.expireKeysMap, this.buildKeyEventName(event));
+		};
+
 		const errorListener = (event: KeyvTelemetryEvent) => {
 			this._errors++;
 			this.incrementKeys(this.errorKeysMap, this.buildKeyEventName(event));
@@ -253,12 +275,14 @@ export class KeyvStats {
 		this._listeners.set("stat:miss", missListener);
 		this._listeners.set("stat:set", setListener);
 		this._listeners.set("stat:delete", deleteListener);
+		this._listeners.set("stat:expire", expireListener);
 		this._listeners.set("stat:error", errorListener);
 
 		emitter.on("stat:hit", hitListener);
 		emitter.on("stat:miss", missListener);
 		emitter.on("stat:set", setListener);
 		emitter.on("stat:delete", deleteListener);
+		emitter.on("stat:expire", expireListener);
 		emitter.on("stat:error", errorListener);
 	}
 
@@ -286,11 +310,13 @@ export class KeyvStats {
 		this._misses = 0;
 		this._sets = 0;
 		this._deletes = 0;
+		this._expireDeletes = 0;
 		this._errors = 0;
 		this.hitKeysMap.clear();
 		this.missKeysMap.clear();
 		this.setKeysMap.clear();
 		this.deleteKeysMap.clear();
+		this.expireKeysMap.clear();
 		this.errorKeysMap.clear();
 	}
 }
